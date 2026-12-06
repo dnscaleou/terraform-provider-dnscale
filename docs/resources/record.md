@@ -37,6 +37,8 @@ resource "dnscale_record" "ipv6" {
 
 ### CNAME Record
 
+Use ALIAS for a hostname target at the zone apex. CNAME is supported below the apex.
+
 ```terraform
 resource "dnscale_record" "cdn" {
   zone_id = dnscale_zone.example.id
@@ -93,7 +95,6 @@ resource "dnscale_record" "srv" {
   type     = "SRV"
   content  = "10 5 5060 sip.example.com."
   ttl      = 3600
-  priority = 0
 }
 ```
 
@@ -109,7 +110,7 @@ resource "dnscale_record" "srv" {
 ### Optional
 
 - `ttl` (Number) - Time-to-live in seconds. Must be between 300 and 86400. Default: `3600`.
-- `priority` (Number) - Priority for MX and SRV records. Must be between 0 and 65535.
+- `priority` (Number) - Preference for MX and SRV records, from 0 to 65535. MX reads the API default when omitted. For SRV, supply the full `priority weight port target.` in `content`. If you also set `priority`, both values must agree.
 - `disabled` (Boolean) - Whether the record is disabled. Default: `false`.
 
 ### Read-Only

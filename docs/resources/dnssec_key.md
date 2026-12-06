@@ -101,6 +101,12 @@ output "ds_records" {
 - `dnskey` (String) - The DNSKEY record content.
 - `ds` (List of String) - The DS record(s) for this key (only for KSK).
 
+## Updates and recovery
+
+Changes to `active` and `published` update the existing signer. Changing the signing role, configured algorithm or configured key size plans a replacement. Review registrar DS records before a planned rollover. Terraform uses the stored public DNSKEY to identify a signer when its regional numeric ID changes.
+
+If a create times out or returns `DNS_MUTATION_PENDING` or `DNS_REGION_CONFLICT`, record the operation reference and check the zone’s signing inventory after recovery. Import the verified key if the create succeeded. A fresh create can generate a second signer.
+
 ## Import
 
 DNSSEC keys can be imported using the format `zone_id/key_id`:

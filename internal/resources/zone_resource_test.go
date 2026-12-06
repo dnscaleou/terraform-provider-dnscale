@@ -2,6 +2,7 @@ package resources_test
 
 import (
 	"fmt"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"os"
 	"testing"
 
@@ -54,7 +55,7 @@ func TestAccZoneResource_basic(t *testing.T) {
 	})
 }
 
-// TestAccZoneResource_update tests zone update (region change requires replacement)
+// TestAccZoneResource_update tests zone update (in-place region change)
 func TestAccZoneResource_update(t *testing.T) {
 	testAccPreCheck(t)
 	rName := fmt.Sprintf("tf-acc-test-%s.com", acctest.RandStringFromCharSet(8, acctest.CharSetAlphaNum))
@@ -69,11 +70,12 @@ func TestAccZoneResource_update(t *testing.T) {
 					resource.TestCheckResourceAttr("dnscale_zone.test", "region", "EU"),
 				),
 			},
-			// Update to US region (should force replacement)
+			// Change region while keeping the zone identity.
 			{
-				Config: testAccZoneResourceConfig(rName, "US"),
+				Config:           testAccZoneResourceConfig(rName, "GLOBAL"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction("dnscale_zone.test", plancheck.ResourceActionUpdate)}},
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr("dnscale_zone.test", "region", "US"),
+					resource.TestCheckResourceAttr("dnscale_zone.test", "region", "GLOBAL"),
 				),
 			},
 		},

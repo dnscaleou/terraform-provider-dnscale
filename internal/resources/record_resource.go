@@ -3,6 +3,7 @@ package resources
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/dnscale/terraform-provider-dnscale/internal/client"
@@ -21,8 +22,9 @@ import (
 
 // Ensure provider defined types fully satisfy framework interfaces.
 var (
-	_ resource.Resource                = &RecordResource{}
-	_ resource.ResourceWithImportState = &RecordResource{}
+	_ resource.Resource                   = &RecordResource{}
+	_ resource.ResourceWithImportState    = &RecordResource{}
+	_ resource.ResourceWithValidateConfig = &RecordResource{}
 )
 
 // NewRecordResource creates a new record resource
@@ -182,6 +184,28 @@ func (r *RecordResource) Schema(ctx context.Context, req resource.SchemaRequest,
 				Default:     booldefault.StaticBool(false),
 			},
 		},
+	}
+}
+
+func (r *RecordResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var data RecordResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
+	if resp.Diagnostics.HasError() || data.Priority.IsUnknown() || data.Priority.IsNull() || data.Type.IsUnknown() || data.Type.IsNull() {
+		return
+	}
+	switch data.Type.ValueString() {
+	case "MX":
+		return
+	case "SRV":
+		fields := strings.Fields(data.Content.ValueString())
+		if len(fields) == 4 {
+			inline, err := strconv.ParseUint(fields[0], 10, 16)
+			if err == nil && int64(inline) != data.Priority.ValueInt64() {
+				resp.Diagnostics.AddAttributeError(path.Root("priority"), "Conflicting SRV priorities", "The priority attribute must match the first value in SRV content. You can omit the attribute when supplying full SRV content.")
+			}
+		}
+	default:
+		resp.Diagnostics.AddAttributeError(path.Root("priority"), "Invalid record priority", "Only MX and SRV records accept a separate priority. Omit the priority attribute for this record type.")
 	}
 }
 

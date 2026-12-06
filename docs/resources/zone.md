@@ -38,6 +38,10 @@ resource "dnscale_zone" "example" {
 - `created_at` (String) - Timestamp when the zone was created.
 - `updated_at` (String) - Timestamp when the zone was last updated.
 
+## Region moves
+
+For a coordinated zone, change the region in one apply and change status in a subsequent apply. Changing a coordinated zone’s type requires an explicit migration. Before moving a signed zone, complete pending signing operations. Run a fresh plan after the move so Terraform can resolve regional key IDs against the stored public DNSKEY. Run zone moves and key edits sequentially, including edits made outside Terraform.
+
 ## Import
 
 Zones can be imported using their ID:

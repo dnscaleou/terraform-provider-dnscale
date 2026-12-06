@@ -1,9 +1,13 @@
 package resources
 
 import (
-	"github.com/dnscale/terraform-provider-dnscale/internal/client"
-	"github.com/hashicorp/terraform-plugin-framework/types"
+	"context"
 	"testing"
+
+	"github.com/dnscale/terraform-provider-dnscale/internal/client"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
 // TestNormalizeRecordContent tests the normalizeRecordContent function
@@ -286,5 +290,40 @@ func TestRecordPresentationAndBinding(t *testing.T) {
 	stored := RecordResourceModel{Type: types.StringValue("MX"), Priority: types.Int64Value(20)}
 	if err := stored.checkMXBinding(&client.Record{Type: "MX", Content: "10 mail.example.", ID: "sibling"}); err == nil {
 		t.Fatal("accepted a v1.0.2 binding to the wrong sibling")
+	}
+}
+
+func TestRecordPriorityValidation(t *testing.T) {
+	ctx := context.Background()
+	r := NewRecordResource().(*RecordResource)
+	var schemaResp resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
+	for _, tc := range []struct {
+		name          string
+		kind, content types.String
+		priority      types.Int64
+		wantError     bool
+	}{
+		{"TXT zero", types.StringValue("TXT"), types.StringValue("text"), types.Int64Value(0), true},
+		{"TXT omitted", types.StringValue("TXT"), types.StringValue("text"), types.Int64Null(), false},
+		{"unknown type", types.StringUnknown(), types.StringValue("text"), types.Int64Value(0), false},
+		{"unknown priority", types.StringValue("TXT"), types.StringValue("text"), types.Int64Unknown(), false},
+		{"MX zero", types.StringValue("MX"), types.StringValue("mx.example."), types.Int64Value(0), false},
+		{"SRV conflicting", types.StringValue("SRV"), types.StringValue("10 5 80 target.example."), types.Int64Value(0), true},
+		{"SRV matching", types.StringValue("SRV"), types.StringValue("0 5 80 target.example."), types.Int64Value(0), false},
+		{"SRV unresolved content", types.StringValue("SRV"), types.StringUnknown(), types.Int64Value(0), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := tfsdk.Plan{Schema: schemaResp.Schema}
+			data := RecordResourceModel{Type: tc.kind, Content: tc.content, Priority: tc.priority}
+			if diags := plan.Set(ctx, &data); diags.HasError() {
+				t.Fatal(diags)
+			}
+			var response resource.ValidateConfigResponse
+			r.ValidateConfig(ctx, resource.ValidateConfigRequest{Config: tfsdk.Config{Schema: schemaResp.Schema, Raw: plan.Raw}}, &response)
+			if response.Diagnostics.HasError() != tc.wantError {
+				t.Fatalf("diagnostics: %v", response.Diagnostics)
+			}
+		})
 	}
 }

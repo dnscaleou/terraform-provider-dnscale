@@ -74,3 +74,17 @@ export DNSCALE_API_KEY="your-api-key"
 
 - `api_key` (String, Sensitive) - DNScale API key for authentication. Can also be set via `DNSCALE_API_KEY` environment variable.
 - `api_url` (String) - DNScale API URL. Defaults to `https://api.dnscale.eu`. Can also be set via `DNSCALE_API_URL` environment variable.
+
+
+## API key scopes
+
+| Terraform operation | Required scopes |
+| --- | --- |
+| Read or list zones | `zones:read` |
+| Manage zones | `zones:read`, `zones:write` |
+| Read or list records | `zones:read`, `records:read` |
+| Manage records | `zones:read`, `records:read`, `records:write` |
+| Read DNSSEC status or signing keys | `zones:read`, `dnssec:read` |
+| Manage signing keys | `zones:read`, `dnssec:read`, `dnssec:write` |
+
+Zone creation requires an account-wide key. DNSSEC operations and zone updates and deletes require full access to the target zone. A key restricted to individual record names can manage records within its allowed names.
