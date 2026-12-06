@@ -1,6 +1,10 @@
 package resources
 
-import "testing"
+import (
+	"github.com/dnscale/terraform-provider-dnscale/internal/client"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"testing"
+)
 
 // TestNormalizeRecordContent tests the normalizeRecordContent function
 func TestNormalizeRecordContent(t *testing.T) {
@@ -190,7 +194,7 @@ func TestNormalizeRecordContent(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := normalizeRecordContent(tt.recordType, tt.content, tt.priority)
+			got, _ := (client.Record{Type: tt.recordType, Content: tt.content, Priority: tt.priority}).ContentAndPriority()
 			if got != tt.want {
 				t.Errorf("normalizeRecordContent(%q, %q) = %q, want %q",
 					tt.recordType, tt.content, got, tt.want)
@@ -252,11 +256,35 @@ func TestNormalizeRecordContent_EdgeCases(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := normalizeRecordContent(tt.recordType, tt.content, nil)
+			got, _ := (client.Record{Type: tt.recordType, Content: tt.content}).ContentAndPriority()
 			if got != tt.want {
 				t.Errorf("normalizeRecordContent(%q, %q) = %q, want %q",
 					tt.recordType, tt.content, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestRecordPresentationAndBinding(t *testing.T) {
+	for _, tc := range []struct {
+		kind, configured, remote, want string
+		priority                       int64
+	}{
+		{"TXT", `"hello"`, "hello", `"hello"`, -1},
+		{"TXT", "'literal'", "'literal'", "'literal'", -1},
+		{"MX", "mx.example.", "0 mx.example.", "mx.example.", 0},
+		{"SRV", "host.example", "10 5 80 host.example.", "host.example", 10},
+		{"SRV", "10 2 443 host.example.", "10 2 443 host.example.", "10 2 443 host.example.", 10},
+		{"SRV", "host.example.", "10 2 443 host.example.", "10 2 443 host.example.", 10},
+	} {
+		data := RecordResourceModel{Content: types.StringValue(tc.configured)}
+		data.setRecord(&client.Record{Type: tc.kind, Content: tc.remote, ID: "test-id"})
+		if data.Content.ValueString() != tc.want || (tc.priority == -1) != data.Priority.IsNull() || tc.priority >= 0 && data.Priority.ValueInt64() != tc.priority {
+			t.Errorf("%s %q: content=%v priority=%v", tc.kind, tc.configured, data.Content, data.Priority)
+		}
+	}
+	stored := RecordResourceModel{Type: types.StringValue("MX"), Priority: types.Int64Value(20)}
+	if err := stored.checkMXBinding(&client.Record{Type: "MX", Content: "10 mail.example.", ID: "sibling"}); err == nil {
+		t.Fatal("accepted a v1.0.2 binding to the wrong sibling")
 	}
 }

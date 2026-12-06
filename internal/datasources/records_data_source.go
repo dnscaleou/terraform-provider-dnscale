@@ -3,7 +3,6 @@ package datasources
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/dnscale/terraform-provider-dnscale/internal/client"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -40,40 +39,6 @@ type RecordModel struct {
 	TTL      types.Int64  `tfsdk:"ttl"`
 	Priority types.Int64  `tfsdk:"priority"`
 	Disabled types.Bool   `tfsdk:"disabled"`
-}
-
-// normalizeRecordContent normalizes record content based on type
-// - TXT: strips surrounding quotes
-// - MX: strips priority prefix (API returns "10 mail.example.com." but we store just "mail.example.com.")
-// - SRV: keeps as-is since weight/port/target are all part of content
-func normalizeRecordContent(recordType, content string, priority *int) string {
-	switch recordType {
-	case "TXT":
-		if len(content) >= 2 {
-			if (content[0] == '"' && content[len(content)-1] == '"') ||
-				(content[0] == '\'' && content[len(content)-1] == '\'') {
-				return content[1 : len(content)-1]
-			}
-		}
-	case "MX":
-		// DNScale API returns MX content with priority prefix embedded
-		// Content like "10 mail.example.com." should become "mail.example.com."
-		parts := strings.SplitN(content, " ", 2)
-		if len(parts) == 2 && len(parts[0]) > 0 {
-			// Check if first part is a number (priority)
-			isNumber := true
-			for _, c := range parts[0] {
-				if c < '0' || c > '9' {
-					isNumber = false
-					break
-				}
-			}
-			if isNumber {
-				return parts[1]
-			}
-		}
-	}
-	return content
 }
 
 func (d *RecordsDataSource) Metadata(ctx context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
@@ -178,17 +143,18 @@ func (d *RecordsDataSource) Read(ctx context.Context, req datasource.ReadRequest
 			continue
 		}
 
+		content, priority := record.ContentAndPriority()
 		recordModel := RecordModel{
 			ID:       types.StringValue(record.ID),
 			Name:     types.StringValue(record.Name),
 			Type:     types.StringValue(record.Type),
-			Content:  types.StringValue(normalizeRecordContent(record.Type, record.Content, record.Priority)),
+			Content:  types.StringValue(content),
 			TTL:      types.Int64Value(int64(record.TTL)),
 			Disabled: types.BoolValue(record.Disabled),
 		}
 
-		if record.Priority != nil {
-			recordModel.Priority = types.Int64Value(int64(*record.Priority))
+		if priority != nil {
+			recordModel.Priority = types.Int64Value(int64(*priority))
 		} else {
 			recordModel.Priority = types.Int64Null()
 		}

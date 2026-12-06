@@ -2,6 +2,7 @@ package resources_test
 
 import (
 	"fmt"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
@@ -40,6 +41,7 @@ func TestAccRecordResource_A(t *testing.T) {
 				ResourceName:      "dnscale_record.test",
 				ImportState:       true,
 				ImportStateVerify: true,
+				ImportStateIdFunc: recordImportID("dnscale_record.test"),
 			},
 		},
 	})
@@ -383,4 +385,76 @@ resource "dnscale_record" "mx" {
   priority = 10
 }
 `, zoneName)
+}
+
+func recordImportID(address string) resource.ImportStateIdFunc {
+	return func(s *terraform.State) (string, error) {
+		attrs := s.RootModule().Resources[address].Primary.Attributes
+		return attrs["zone_id"] + "/" + attrs["id"], nil
+	}
+}
+
+func TestAccRecordMXSiblings(t *testing.T) {
+	testAccPreCheck(t)
+	name := "tf-mx-" + acctest.RandStringFromCharSet(8, acctest.CharSetAlphaNum) + ".example"
+	config := func(extra string) string {
+		return testAccZoneResourceConfig(name, "EU") + fmt.Sprintf(`
+resource "dnscale_record" "default" {
+  zone_id = dnscale_zone.test.id
+  name = "%[1]s."
+  type = "MX"
+  content = "mail.%[1]s."
+}
+%[2]s
+`, name, extra)
+	}
+	sibling := func(priority int) string {
+		return fmt.Sprintf(`resource "dnscale_record" "sibling" {
+  zone_id = dnscale_zone.test.id
+  name = "%[1]s."
+  type = "MX"
+  content = "mail.%[1]s."
+  priority = %[2]d
+  depends_on = [dnscale_record.default]
+}`, name, priority)
+	}
+	var defaultID, oldSiblingID string
+	check := func(want string) resource.TestCheckFunc {
+		return func(s *terraform.State) error {
+			rs := s.RootModule().Resources
+			first := rs["dnscale_record.default"].Primary.Attributes
+			if first["priority"] != "10" || (defaultID != "" && first["id"] != defaultID) {
+				return fmt.Errorf("default MX changed: %v", first)
+			}
+			defaultID = first["id"]
+			if want != "" {
+				second := rs["dnscale_record.sibling"].Primary.Attributes
+				if second["priority"] != want || second["id"] == defaultID || (want == "0" && oldSiblingID == second["id"]) {
+					return fmt.Errorf("wrong sibling binding: %v", second)
+				}
+				oldSiblingID = second["id"]
+			} else {
+				values := rs["data.dnscale_records.mail"].Primary.Attributes
+				if values["records.#"] != "1" || values["records.0.id"] != defaultID || values["records.0.priority"] != "10" {
+					return fmt.Errorf("unexpected remaining MX values: %v", values)
+				}
+			}
+			return nil
+		}
+	}
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: config(sibling(20)), Check: check("20")},
+			{Config: config(sibling(0)), Check: check("0")},
+			{ResourceName: "dnscale_record.sibling", ImportState: true, ImportStateVerify: true, ImportStateIdFunc: recordImportID("dnscale_record.sibling")},
+			{Config: config("")},
+			{Config: config("") + `data "dnscale_records" "mail" {
+  zone_id = dnscale_zone.test.id
+  type = "MX"
+  depends_on = [dnscale_record.default]
+}
+`, Check: check("")},
+		},
+	})
 }

@@ -47,38 +47,69 @@ type RecordResourceModel struct {
 	Disabled types.Bool   `tfsdk:"disabled"`
 }
 
-// normalizeRecordContent normalizes record content based on type
-// - TXT: strips surrounding quotes
-// - MX: strips priority prefix (API returns "10 mail.example.com." but we store just "mail.example.com.")
-// - SRV: keeps as-is since weight/port/target are all part of content
-func normalizeRecordContent(recordType, content string, priority *int) string {
-	switch recordType {
-	case "TXT":
-		if len(content) >= 2 {
-			if (content[0] == '"' && content[len(content)-1] == '"') ||
-				(content[0] == '\'' && content[len(content)-1] == '\'') {
-				return content[1 : len(content)-1]
+func (data RecordResourceModel) input(priority types.Int64) client.RecordInput {
+	input := client.RecordInput{
+		Name: data.Name.ValueString(), Type: data.Type.ValueString(), Content: data.Content.ValueString(),
+		TTL: int(data.TTL.ValueInt64()), Disabled: data.Disabled.ValueBool(),
+	}
+	if !priority.IsNull() && !priority.IsUnknown() {
+		value := int(priority.ValueInt64())
+		input.Priority = &value
+	}
+	return input
+}
+
+func (data *RecordResourceModel) setRecord(record *client.Record) {
+	content, priority := record.ContentAndPriority()
+	// Preserve the HCL spelling when the API expanded a shorthand SRV or
+	// unwrapped a quoted TXT. Imported records use the API representation.
+	configured := data.Content.ValueString()
+	if !data.Content.IsNull() && !data.Content.IsUnknown() {
+		switch record.Type {
+		case "TXT":
+			if configured == record.Content || (len(configured) >= 2 && configured[0] == '"' && configured[len(configured)-1] == '"' && configured[1:len(configured)-1] == record.Content) {
+				content = configured
 			}
-		}
-	case "MX":
-		// DNScale API returns MX content with priority prefix embedded
-		// Content like "10 mail.example.com." should become "mail.example.com."
-		parts := strings.SplitN(content, " ", 2)
-		if len(parts) == 2 && len(parts[0]) > 0 {
-			// Check if first part is a number (priority)
-			isNumber := true
-			for _, c := range parts[0] {
-				if c < '0' || c > '9' {
-					isNumber = false
-					break
-				}
-			}
-			if isNumber {
-				return parts[1]
+		case "SRV":
+			fields := strings.Fields(content)
+			if len(fields) == 4 && fields[1] == "5" && fields[2] == "80" && strings.TrimSuffix(configured, ".") == strings.TrimSuffix(fields[3], ".") {
+				content = configured
 			}
 		}
 	}
-	return content
+	data.ID = types.StringValue(record.ID)
+	data.Name = types.StringValue(record.Name)
+	data.Type = types.StringValue(record.Type)
+	data.Content = types.StringValue(content)
+	data.TTL = types.Int64Value(int64(record.TTL))
+	data.Disabled = types.BoolValue(record.Disabled)
+	data.Priority = types.Int64Null()
+	if priority != nil {
+		data.Priority = types.Int64Value(int64(*priority))
+	}
+}
+
+// An MX preference is part of its content-derived ID. An unchanged ID with a
+// different preference can be a v1.0.2 binding to another value in the RRset.
+func (data RecordResourceModel) checkMXBinding(record *client.Record) error {
+	if data.Type.ValueString() == "MX" && !data.Priority.IsNull() && !data.Priority.IsUnknown() {
+		_, priority := record.ContentAndPriority()
+		if priority != nil && int64(*priority) != data.Priority.ValueInt64() {
+			return fmt.Errorf("stored MX priority %d differs from priority %d at record ID %s. Back up state, verify both MX IDs in DNScale, and re-import the correct record before applying", data.Priority.ValueInt64(), *priority, record.ID)
+		}
+	}
+	return nil
+}
+
+func (r *RecordResource) verifyMXBeforeWrite(ctx context.Context, data RecordResourceModel) error {
+	if data.Type.ValueString() != "MX" || data.Priority.IsNull() {
+		return nil
+	}
+	record, err := r.client.GetRecord(ctx, data.ZoneID.ValueString(), data.ID.ValueString())
+	if err != nil {
+		return err
+	}
+	return data.checkMXBinding(record)
 }
 
 func (r *RecordResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -136,8 +167,9 @@ func (r *RecordResource) Schema(ctx context.Context, req resource.SchemaRequest,
 				},
 			},
 			"priority": schema.Int64Attribute{
-				Description: "Priority for MX and SRV records (0-65535).",
+				Description: "Priority for MX and SRV records (0-65535). Omit to use the API preference.",
 				Optional:    true,
+				Computed:    true,
 				Validators: []validator.Int64{
 					int64validator.AtLeast(0),
 					int64validator.AtMost(65535),
@@ -174,24 +206,14 @@ func (r *RecordResource) Configure(ctx context.Context, req resource.ConfigureRe
 func (r *RecordResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var data RecordResourceModel
 
+	var priority types.Int64
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("priority"), &priority)...)
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	// Build record input
-	input := client.RecordInput{
-		Name:     data.Name.ValueString(),
-		Type:     data.Type.ValueString(),
-		Content:  data.Content.ValueString(),
-		TTL:      int(data.TTL.ValueInt64()),
-		Disabled: data.Disabled.ValueBool(),
-	}
-
-	if !data.Priority.IsNull() && !data.Priority.IsUnknown() {
-		priority := int(data.Priority.ValueInt64())
-		input.Priority = &priority
-	}
+	input := data.input(priority)
 
 	// Create record via API
 	record, err := r.client.CreateRecord(ctx, data.ZoneID.ValueString(), input)
@@ -200,38 +222,11 @@ func (r *RecordResource) Create(ctx context.Context, req resource.CreateRequest,
 		return
 	}
 
-	// For TXT/MX/SRV records, the API may return a different ID or content than what
-	// subsequent List/Get calls return. Fetch the canonical record to ensure we store
-	// the correct ID and normalized content.
-	recordType := data.Type.ValueString()
-	if recordType == "TXT" || recordType == "MX" || recordType == "SRV" {
-		records, err := r.client.ListRecords(ctx, data.ZoneID.ValueString())
-		if err != nil {
-			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Unable to list records after create, got error: %s", err))
-			return
-		}
-		normalizedContent := normalizeRecordContent(record.Type, record.Content, record.Priority)
-		for _, r := range records {
-			if r.Name == record.Name && r.Type == record.Type &&
-				normalizeRecordContent(r.Type, r.Content, r.Priority) == normalizedContent {
-				record = &r
-				break
-			}
-		}
+	if record.ID == "" {
+		resp.Diagnostics.AddError("Missing record ID", "The API accepted the write without returning a record ID. Inspect the zone and import the intended record before retrying.")
+		return
 	}
-
-	// Map response to model
-	data.ID = types.StringValue(record.ID)
-	data.Name = types.StringValue(record.Name)
-	data.Type = types.StringValue(record.Type)
-	data.Content = types.StringValue(normalizeRecordContent(record.Type, record.Content, record.Priority))
-	data.TTL = types.Int64Value(int64(record.TTL))
-	data.Disabled = types.BoolValue(record.Disabled)
-
-	if record.Priority != nil {
-		data.Priority = types.Int64Value(int64(*record.Priority))
-	}
-
+	data.setRecord(record)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -254,34 +249,11 @@ func (r *RecordResource) Read(ctx context.Context, req resource.ReadRequest, res
 		return
 	}
 
-	// Map response to model
-	data.ID = types.StringValue(record.ID)
-	data.Name = types.StringValue(record.Name)
-	data.Type = types.StringValue(record.Type)
-	data.Content = types.StringValue(normalizeRecordContent(record.Type, record.Content, record.Priority))
-	data.TTL = types.Int64Value(int64(record.TTL))
-	data.Disabled = types.BoolValue(record.Disabled)
-
-	if record.Priority != nil {
-		data.Priority = types.Int64Value(int64(*record.Priority))
-	} else if record.Type == "MX" {
-		// For MX records, the API embeds priority in content (e.g., "10 mail.example.com.")
-		// Extract it from content if not provided separately
-		parts := strings.SplitN(record.Content, " ", 2)
-		if len(parts) == 2 {
-			var priority int
-			if _, err := fmt.Sscanf(parts[0], "%d", &priority); err == nil {
-				data.Priority = types.Int64Value(int64(priority))
-			} else {
-				data.Priority = types.Int64Null()
-			}
-		} else {
-			data.Priority = types.Int64Null()
-		}
-	} else {
-		data.Priority = types.Int64Null()
+	if err := data.checkMXBinding(record); err != nil {
+		resp.Diagnostics.AddError("Ambiguous MX record in Terraform state", err.Error())
+		return
 	}
-
+	data.setRecord(record)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -289,25 +261,25 @@ func (r *RecordResource) Update(ctx context.Context, req resource.UpdateRequest,
 	var data RecordResourceModel
 	var state RecordResourceModel
 
+	var priority types.Int64
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("priority"), &priority)...)
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	// Build record input
-	input := client.RecordInput{
-		Name:     data.Name.ValueString(),
-		Type:     data.Type.ValueString(),
-		Content:  data.Content.ValueString(),
-		TTL:      int(data.TTL.ValueInt64()),
-		Disabled: data.Disabled.ValueBool(),
+	if err := r.verifyMXBeforeWrite(ctx, state); err != nil {
+		resp.Diagnostics.AddError("Unable to verify MX record identity", err.Error())
+		return
 	}
-
-	if !data.Priority.IsNull() && !data.Priority.IsUnknown() {
-		priority := int(data.Priority.ValueInt64())
-		input.Priority = &priority
+	// An imported MX or abbreviated SRV may have a server-selected preference.
+	// Keep it on unrelated edits. Full SRV RDATA already carries its own value.
+	if priority.IsNull() && (data.Type.ValueString() == "MX" ||
+		(data.Type.ValueString() == "SRV" && len(strings.Fields(data.Content.ValueString())) == 1)) {
+		priority = state.Priority
 	}
+	input := data.input(priority)
 
 	// Update record via API (uses the state's ID)
 	record, err := r.client.UpdateRecord(ctx, data.ZoneID.ValueString(), state.ID.ValueString(), input)
@@ -316,36 +288,11 @@ func (r *RecordResource) Update(ctx context.Context, req resource.UpdateRequest,
 		return
 	}
 
-	// For TXT/MX/SRV records, fetch the canonical record to get the correct ID
-	recordType := data.Type.ValueString()
-	if recordType == "TXT" || recordType == "MX" || recordType == "SRV" {
-		records, err := r.client.ListRecords(ctx, data.ZoneID.ValueString())
-		if err != nil {
-			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Unable to list records after update, got error: %s", err))
-			return
-		}
-		normalizedContent := normalizeRecordContent(record.Type, record.Content, record.Priority)
-		for _, r := range records {
-			if r.Name == record.Name && r.Type == record.Type &&
-				normalizeRecordContent(r.Type, r.Content, r.Priority) == normalizedContent {
-				record = &r
-				break
-			}
-		}
+	if record.ID == "" {
+		resp.Diagnostics.AddError("Missing record ID", "The API accepted the write without returning a record ID. Inspect the zone and import the intended record before retrying.")
+		return
 	}
-
-	// Map response to model (ID may change if content changed)
-	data.ID = types.StringValue(record.ID)
-	data.Name = types.StringValue(record.Name)
-	data.Type = types.StringValue(record.Type)
-	data.Content = types.StringValue(normalizeRecordContent(record.Type, record.Content, record.Priority))
-	data.TTL = types.Int64Value(int64(record.TTL))
-	data.Disabled = types.BoolValue(record.Disabled)
-
-	if record.Priority != nil {
-		data.Priority = types.Int64Value(int64(*record.Priority))
-	}
-
+	data.setRecord(record)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -358,7 +305,10 @@ func (r *RecordResource) Delete(ctx context.Context, req resource.DeleteRequest,
 	}
 
 	// Delete record via API
-	err := r.client.DeleteRecord(ctx, data.ZoneID.ValueString(), data.ID.ValueString())
+	err := r.verifyMXBeforeWrite(ctx, data)
+	if err == nil {
+		err = r.client.DeleteRecord(ctx, data.ZoneID.ValueString(), data.ID.ValueString())
+	}
 	if err != nil {
 		if client.IsNotFound(err) {
 			return
