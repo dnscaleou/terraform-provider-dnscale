@@ -8,10 +8,12 @@ import (
 
 	"github.com/dnscale/terraform-provider-dnscale/internal/client"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -50,9 +52,8 @@ type DNSSECKeyResourceModel struct {
 
 func dnssecKeyTypeStateValue(configured types.String, apiKeyType string) types.String {
 	if !configured.IsNull() && !configured.IsUnknown() {
-		value := strings.ToUpper(configured.ValueString())
-		if value != "" {
-			return types.StringValue(value)
+		if configured.ValueString() != "" {
+			return configured
 		}
 	}
 	return types.StringValue(strings.ToUpper(apiKeyType))
@@ -81,7 +82,9 @@ func (r *DNSSECKeyResource) Schema(ctx context.Context, req resource.SchemaReque
 				Description: "Key type: KSK (Key-Signing-Key), ZSK (Zone-Signing-Key), or CSK (Combined-Signing-Key).",
 				Required:    true,
 				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
+					stringplanmodifier.RequiresReplaceIf(func(_ context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
+						resp.RequiresReplace = !strings.EqualFold(req.PlanValue.ValueString(), req.StateValue.ValueString())
+					}, "Changing the signing role requires replacement.", "Changing the signing role requires replacement."),
 				},
 				Validators: []validator.String{
 					stringvalidator.OneOf("KSK", "ZSK", "CSK", "ksk", "zsk", "csk"),
@@ -92,13 +95,14 @@ func (r *DNSSECKeyResource) Schema(ctx context.Context, req resource.SchemaReque
 				Optional:    true,
 				Computed:    true,
 				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
+					stringplanmodifier.RequiresReplaceIfConfigured(),
 				},
 			},
 			"bits": schema.Int64Attribute{
-				Description: "Key size in bits.",
-				Optional:    true,
-				Computed:    true,
+				Description:   "Key size in bits. Changing the configured size requires replacement.",
+				PlanModifiers: []planmodifier.Int64{int64planmodifier.RequiresReplaceIfConfigured()},
+				Optional:      true,
+				Computed:      true,
 			},
 			"active": schema.BoolAttribute{
 				Description: "Whether the key is used for signing. Default: true.",
@@ -185,7 +189,52 @@ func (r *DNSSECKeyResource) Create(ctx context.Context, req resource.CreateReque
 		return
 	}
 
-	// Map response to model
+	resp.Diagnostics.Append(data.setKey(ctx, key)...)
+	if !resp.Diagnostics.HasError() {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	}
+}
+
+// An import has only the zone and numeric ID. After the first read the public
+// DNSKEY identifies the signer even when a region change reassigns that ID.
+func (r *DNSSECKeyResource) resolveKey(ctx context.Context, state DNSSECKeyResourceModel) (*client.Cryptokey, error) {
+	zone := state.ZoneID.ValueString()
+	id := int(state.ID.ValueInt64())
+	if id <= 0 {
+		return nil, fmt.Errorf("invalid stored DNSSEC key ID %d", id)
+	}
+	identity := strings.Join(strings.Fields(state.DNSKey.ValueString()), " ")
+	if identity == "" {
+		return r.client.GetCryptokey(ctx, zone, id)
+	}
+	keys, err := r.client.ListCryptokeys(ctx, zone)
+	if err != nil {
+		return nil, err
+	}
+	var match *client.Cryptokey
+	reused := false
+	for i := range keys {
+		if strings.Join(strings.Fields(keys[i].DNSKey), " ") == identity {
+			if match != nil {
+				return nil, fmt.Errorf("multiple keys match the stored public DNSKEY in zone %s; verify the signing inventory", zone)
+			}
+			match = &keys[i]
+		} else if keys[i].ID == id {
+			reused = true
+		}
+	}
+	if match == nil && reused {
+		return nil, fmt.Errorf("key ID %d now belongs to a different DNSKEY in zone %s; verify the signing inventory and import the intended key", id, zone)
+	}
+	return match, nil
+}
+
+func (data *DNSSECKeyResourceModel) setKey(ctx context.Context, key *client.Cryptokey) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if key.ID <= 0 || strings.TrimSpace(key.DNSKey) == "" {
+		diags.AddError("Incomplete DNSSEC key response", "Verify the zone's signing inventory before retrying. The API response did not identify a public signing key.")
+		return diags
+	}
 	data.ID = types.Int64Value(int64(key.ID))
 	data.KeyType = dnssecKeyTypeStateValue(data.KeyType, key.KeyType)
 	data.Algorithm = types.StringValue(key.Algorithm)
@@ -194,17 +243,12 @@ func (r *DNSSECKeyResource) Create(ctx context.Context, req resource.CreateReque
 	data.Published = types.BoolValue(key.Published)
 	data.KeyTag = types.Int64Value(int64(key.KeyTag))
 	data.DNSKey = types.StringValue(key.DNSKey)
-
-	// Convert DS records to list
-	dsValues := make([]types.String, len(key.DS))
-	for i, ds := range key.DS {
-		dsValues[i] = types.StringValue(ds)
+	ds := make([]types.String, len(key.DS))
+	for i, value := range key.DS {
+		ds[i] = types.StringValue(value)
 	}
-	dsList, diags := types.ListValueFrom(ctx, types.StringType, dsValues)
-	resp.Diagnostics.Append(diags...)
-	data.DS = dsList
-
-	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	data.DS, diags = types.ListValueFrom(ctx, types.StringType, ds)
+	return diags
 }
 
 func (r *DNSSECKeyResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -216,7 +260,7 @@ func (r *DNSSECKeyResource) Read(ctx context.Context, req resource.ReadRequest, 
 	}
 
 	// Get cryptokey from API
-	key, err := r.client.GetCryptokey(ctx, data.ZoneID.ValueString(), int(data.ID.ValueInt64()))
+	key, err := r.resolveKey(ctx, data)
 	if err != nil {
 		if client.IsNotFound(err) {
 			resp.State.RemoveResource(ctx)
@@ -226,31 +270,20 @@ func (r *DNSSECKeyResource) Read(ctx context.Context, req resource.ReadRequest, 
 		return
 	}
 
-	// Map response to model
-	data.ID = types.Int64Value(int64(key.ID))
-	data.KeyType = dnssecKeyTypeStateValue(data.KeyType, key.KeyType)
-	data.Algorithm = types.StringValue(key.Algorithm)
-	data.Bits = types.Int64Value(int64(key.Bits))
-	data.Active = types.BoolValue(key.Active)
-	data.Published = types.BoolValue(key.Published)
-	data.KeyTag = types.Int64Value(int64(key.KeyTag))
-	data.DNSKey = types.StringValue(key.DNSKey)
-
-	// Convert DS records to list
-	dsValues := make([]types.String, len(key.DS))
-	for i, ds := range key.DS {
-		dsValues[i] = types.StringValue(ds)
+	if key == nil {
+		resp.State.RemoveResource(ctx)
+		return
 	}
-	dsList, diags := types.ListValueFrom(ctx, types.StringType, dsValues)
-	resp.Diagnostics.Append(diags...)
-	data.DS = dsList
-
-	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(data.setKey(ctx, key)...)
+	if !resp.Diagnostics.HasError() {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	}
 }
 
 func (r *DNSSECKeyResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var data DNSSECKeyResourceModel
+	var data, prior DNSSECKeyResourceModel
 
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -269,33 +302,31 @@ func (r *DNSSECKeyResource) Update(ctx context.Context, req resource.UpdateReque
 		input.Published = &published
 	}
 
-	// Update cryptokey via API
-	key, err := r.client.UpdateCryptokey(ctx, data.ZoneID.ValueString(), int(data.ID.ValueInt64()), input)
+	key, err := r.resolveKey(ctx, prior)
 	if err != nil {
-		resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Unable to update DNSSEC key, got error: %s", err))
+		resp.Diagnostics.AddError("Unable to identify DNSSEC key", err.Error())
 		return
 	}
-
-	// Map response to model
-	data.ID = types.Int64Value(int64(key.ID))
-	data.KeyType = dnssecKeyTypeStateValue(data.KeyType, key.KeyType)
-	data.Algorithm = types.StringValue(key.Algorithm)
-	data.Bits = types.Int64Value(int64(key.Bits))
-	data.Active = types.BoolValue(key.Active)
-	data.Published = types.BoolValue(key.Published)
-	data.KeyTag = types.Int64Value(int64(key.KeyTag))
-	data.DNSKey = types.StringValue(key.DNSKey)
-
-	// Convert DS records to list
-	dsValues := make([]types.String, len(key.DS))
-	for i, ds := range key.DS {
-		dsValues[i] = types.StringValue(ds)
+	if key == nil || prior.DNSKey.ValueString() == "" {
+		resp.Diagnostics.AddError("Missing DNSSEC key identity", "Refresh Terraform state and verify the zone's public signing keys before applying.")
+		return
 	}
-	dsList, diags := types.ListValueFrom(ctx, types.StringType, dsValues)
-	resp.Diagnostics.Append(diags...)
-	data.DS = dsList
-
-	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	if key.Active != data.Active.ValueBool() || key.Published != data.Published.ValueBool() {
+		updated, err := r.client.UpdateCryptokey(ctx, prior.ZoneID.ValueString(), key.ID, input)
+		if err != nil {
+			resp.Diagnostics.AddError("Unable to update DNSSEC key", err.Error())
+			return
+		}
+		if updated.DNSKey != key.DNSKey {
+			resp.Diagnostics.AddError("DNSSEC key identity changed during update", "Verify the zone's signing inventory before applying again.")
+			return
+		}
+		key = updated
+	}
+	resp.Diagnostics.Append(data.setKey(ctx, key)...)
+	if !resp.Diagnostics.HasError() {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	}
 }
 
 func (r *DNSSECKeyResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -307,7 +338,14 @@ func (r *DNSSECKeyResource) Delete(ctx context.Context, req resource.DeleteReque
 	}
 
 	// Delete cryptokey via API
-	err := r.client.DeleteCryptokey(ctx, data.ZoneID.ValueString(), int(data.ID.ValueInt64()))
+	if data.DNSKey.ValueString() == "" {
+		resp.Diagnostics.AddError("Missing DNSSEC key identity", "Refresh Terraform state before deleting this signing key.")
+		return
+	}
+	key, err := r.resolveKey(ctx, data)
+	if err == nil && key != nil {
+		err = r.client.DeleteCryptokey(ctx, data.ZoneID.ValueString(), key.ID)
+	}
 	if err != nil {
 		if client.IsNotFound(err) {
 			return
@@ -329,10 +367,10 @@ func (r *DNSSECKeyResource) ImportState(ctx context.Context, req resource.Import
 	}
 
 	keyID, err := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil {
+	if err != nil || keyID <= 0 {
 		resp.Diagnostics.AddError(
 			"Invalid Key ID",
-			"Key ID must be a valid integer",
+			"Key ID must be a positive integer",
 		)
 		return
 	}
