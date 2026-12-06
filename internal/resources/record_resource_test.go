@@ -277,6 +277,8 @@ func TestRecordPresentationAndBinding(t *testing.T) {
 		{"TXT", `"hello"`, "hello", `"hello"`, -1},
 		{"TXT", "'literal'", "'literal'", "'literal'", -1},
 		{"MX", "mx.example.", "0 mx.example.", "mx.example.", 0},
+		{"MX", "mx.example", "0 mx.example.", "mx.example", 0},
+		{"SRV", "10 5 80 target.example", "10 5 80 target.example.", "10 5 80 target.example", 10},
 		{"SRV", "host.example", "10 5 80 host.example.", "host.example", 10},
 		{"SRV", "10 2 443 host.example.", "10 2 443 host.example.", "10 2 443 host.example.", 10},
 		{"SRV", "host.example.", "10 2 443 host.example.", "10 2 443 host.example.", 10},

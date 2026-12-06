@@ -51,10 +51,8 @@ type DNSSECKeyResourceModel struct {
 }
 
 func dnssecKeyTypeStateValue(configured types.String, apiKeyType string) types.String {
-	if !configured.IsNull() && !configured.IsUnknown() {
-		if configured.ValueString() != "" {
-			return configured
-		}
+	if configured.ValueString() != "" {
+		return configured
 	}
 	return types.StringValue(strings.ToUpper(apiKeyType))
 }
@@ -217,6 +215,9 @@ func (r *DNSSECKeyResource) resolveKey(ctx context.Context, state DNSSECKeyResou
 		if strings.Join(strings.Fields(keys[i].DNSKey), " ") == identity {
 			if match != nil {
 				return nil, fmt.Errorf("multiple keys match the stored public DNSKEY in zone %s; verify the signing inventory", zone)
+			}
+			if keys[i].ID <= 0 {
+				return nil, fmt.Errorf("matching DNSKEY has no valid regional ID in zone %s", zone)
 			}
 			match = &keys[i]
 		} else if keys[i].ID == id {

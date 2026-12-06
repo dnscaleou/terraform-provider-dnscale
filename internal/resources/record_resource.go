@@ -51,8 +51,11 @@ type RecordResourceModel struct {
 
 func (data RecordResourceModel) input(priority types.Int64) client.RecordInput {
 	input := client.RecordInput{
-		Name: data.Name.ValueString(), Type: data.Type.ValueString(), Content: data.Content.ValueString(),
-		TTL: int(data.TTL.ValueInt64()), Disabled: data.Disabled.ValueBool(),
+		Name:     data.Name.ValueString(),
+		Type:     data.Type.ValueString(),
+		Content:  data.Content.ValueString(),
+		TTL:      int(data.TTL.ValueInt64()),
+		Disabled: data.Disabled.ValueBool(),
 	}
 	if !priority.IsNull() && !priority.IsUnknown() {
 		value := int(priority.ValueInt64())
@@ -69,12 +72,16 @@ func (data *RecordResourceModel) setRecord(record *client.Record) {
 	if !data.Content.IsNull() && !data.Content.IsUnknown() {
 		switch record.Type {
 		case "TXT":
-			if configured == record.Content || (len(configured) >= 2 && configured[0] == '"' && configured[len(configured)-1] == '"' && configured[1:len(configured)-1] == record.Content) {
+			if configured == record.Content || configured == `"`+record.Content+`"` {
 				content = configured
 			}
-		case "SRV":
+		case "MX", "SRV":
+			if strings.TrimSuffix(configured, ".") == strings.TrimSuffix(content, ".") {
+				content = configured
+				break
+			}
 			fields := strings.Fields(content)
-			if len(fields) == 4 && fields[1] == "5" && fields[2] == "80" && strings.TrimSuffix(configured, ".") == strings.TrimSuffix(fields[3], ".") {
+			if record.Type == "SRV" && len(fields) == 4 && fields[1] == "5" && fields[2] == "80" && strings.TrimSuffix(configured, ".") == strings.TrimSuffix(fields[3], ".") {
 				content = configured
 			}
 		}

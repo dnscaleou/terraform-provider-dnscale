@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -647,6 +649,31 @@ func TestAPIError(t *testing.T) {
 	}
 	if err.Error() != "API error: Zone name is invalid (code: INVALID_INPUT)" {
 		t.Errorf("CreateZone() error = %v, want specific error message", err)
+	}
+}
+
+func TestDNSSECCreateReportsUnresolvedOperation(t *testing.T) {
+	const operation = "5bd15561-3dd0-4281-a56f-16026b3c062b"
+	for _, tc := range []struct {
+		status int
+		code   string
+	}{
+		{http.StatusConflict, "DNS_REGION_CONFLICT"},
+		{http.StatusServiceUnavailable, "DNS_MUTATION_PENDING"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			var writes atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				writes.Add(1)
+				w.WriteHeader(tc.status)
+				_, _ = fmt.Fprintf(w, `{"status":"error","error":{"code":"%s","message":"Verify signing inventory. Operation %s.","details":[{"operation_id":"%s"}]}}`, tc.code, operation, operation)
+			}))
+			defer server.Close()
+			_, err := newTestClient(server).CreateCryptokey(context.Background(), "zone", CryptokeyInput{KeyType: "csk"})
+			if err == nil || IsNotFound(err) || !strings.Contains(err.Error(), operation) || !strings.Contains(err.Error(), tc.code) || writes.Load() != 1 {
+				t.Fatalf("got %v after %d requests", err, writes.Load())
+			}
+		})
 	}
 }
 
