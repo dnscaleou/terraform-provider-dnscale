@@ -2,13 +2,13 @@ HOSTNAME=registry.terraform.io
 NAMESPACE=dnscaleou
 NAME=dnscale
 BINARY=terraform-provider-${NAME}
-VERSION=1.0.0
+VERSION ?= 1.0.3
 OS_ARCH=darwin_arm64
 
 default: build
 
 build:
-	go build -o ${BINARY}
+	go build -ldflags "-X main.version=${VERSION}" -o ${BINARY}
 
 install: build
 	mkdir -p ~/.terraform.d/plugins/${HOSTNAME}/${NAMESPACE}/${NAME}/${VERSION}/${OS_ARCH}

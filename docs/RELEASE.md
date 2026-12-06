@@ -33,63 +33,47 @@ These should already be configured for the existing `dnscaleou/dnscale` provider
 
 HashiCorp requires valid SemVer tags prefixed with `v`, for example `v1.0.1`. Do not replace, retag, or mutate an already published version; publish a new version instead.
 
-## Release Checklist
+## Publish v1.0.3
 
-1. Start from a clean provider worktree, except for any unrelated user-local files that should not be released.
+Run these commands from the provider repository (`providers/terraform-provider-dnscale` in the DNScale workspace). The annotated tag identifies the release commit. Pushing that tag starts the signed GitHub release. This release deploys the Terraform plugin and requires no API migration.
 
-   ```bash
-   git status --short
-   ```
-
-2. Run formatting and tests.
+1. Check the release commit and local tag.
 
    ```bash
-   gofmt -w .
-   GOCACHE=$(pwd)/.gocache go test ./...
-   rm -rf .gocache
+   git fetch origin main
+   git log --oneline origin/main..v1.0.3
+   git show --no-patch v1.0.3
+   test "$(git rev-parse 'v1.0.3^{commit}')" = "$(git rev-parse main)"
+   git diff --check origin/main..v1.0.3
    ```
 
-   Acceptance tests require a live API key and will skip without `DNSCALE_API_KEY` where implemented:
+2. Run the tests from the release commit. For acceptance, set `DNSCALE_API_URL` to a disposable API and `DNSCALE_API_KEY` to its test account credential. The account needs an active subscription, both DNS regions, and zone, record and DNSSEC read/write scopes.
 
    ```bash
-   TF_ACC=1 DNSCALE_API_KEY=... go test ./... -run TestAcc -count=1
+   go test -race -count=1 ./...
+   TF_ACC=1 DNSCALE_API_URL="${DNSCALE_API_URL:?set disposable API URL}" \
+     DNSCALE_API_KEY="${DNSCALE_API_KEY:?set test account key}" \
+     go test -count=1 -timeout 30m ./... -run TestAcc
    ```
 
-3. Commit the release changes.
-
-   ```bash
-   git add .
-   git commit -m "chore: prepare terraform provider release"
-   ```
-
-4. Choose the next SemVer tag. For bug fixes, use the next patch version.
-
-   ```bash
-   git tag -a v1.0.1 -m "v1.0.1"
-   ```
-
-5. Push the commit and tag.
+3. Push the reviewed commits and verify the Tests workflow for that commit. To run live acceptance in GitHub Actions, configure the repository variable `DNSCALE_ACCEPTANCE_API_URL` and secret `DNSCALE_API_KEY` for the same disposable account.
 
    ```bash
    git push origin main
-   git push origin v1.0.1
+   gh run list --workflow test.yml --commit "$(git rev-parse 'v1.0.3^{commit}')"
    ```
 
-6. Watch the GitHub Actions release workflow. It should create a GitHub release with:
-
-   - `terraform-provider-dnscale_<version>_<os>_<arch>.zip`
-   - `terraform-provider-dnscale_<version>_manifest.json`
-   - `terraform-provider-dnscale_<version>_SHA256SUMS`
-   - `terraform-provider-dnscale_<version>_SHA256SUMS.sig`
-
-7. Verify the Terraform Registry ingested the new version:
+4. Push the release tag after the checks pass. The Release workflow builds the platform archives, uploads the Registry manifest and signs the checksum list using the repository’s configured GPG key.
 
    ```bash
-   terraform init -upgrade
-   terraform providers
+   git push origin refs/tags/v1.0.3
+   gh run list --workflow release.yml --commit "$(git rev-parse 'v1.0.3^{commit}')"
+   gh release view v1.0.3
    ```
 
-   Also check the public page: https://registry.terraform.io/providers/dnscaleou/dnscale
+5. Confirm Registry ingestion from a fresh workspace that uses direct Registry installation. Declare source `dnscaleou/dnscale` with version `= 1.0.3`, run `terraform init`, and verify that it installs the signed v1.0.3 package. For an existing workspace, follow the state checks in the [v1.0.3 upgrade guide](UPGRADE-1.0.3.md). [Registry release metadata](https://registry.terraform.io/v1/providers/dnscaleou/dnscale/1.0.3)
+
+If publication fails, inspect the Release workflow and its assets before retrying. For a defect discovered after publication, keep the published tag immutable and prepare a new patch.
 
 ## Local Dry Run
 

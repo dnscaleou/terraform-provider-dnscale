@@ -203,7 +203,7 @@ go build -o terraform-provider-dnscale
 go test ./...
 
 # Acceptance tests (requires API key)
-DNSCALE_API_KEY=your-key go test -v ./... -run TestAcc
+TF_ACC=1 DNSCALE_API_URL=https://api-sandbox.dnscale.eu DNSCALE_API_KEY=your-test-key go test -v ./... -run TestAcc
 ```
 
 ### Generating Documentation
@@ -214,7 +214,7 @@ go generate ./...
 
 ### Releasing
 
-Release and Terraform Registry publishing steps are documented in [docs/RELEASE.md](docs/RELEASE.md).
+See the [publishing instructions](docs/RELEASE.md) and [v1.0.3 upgrade guide](docs/UPGRADE-1.0.3.md).
 
 ## License
 
