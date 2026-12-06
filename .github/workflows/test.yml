@@ -50,7 +50,7 @@ jobs:
           name: coverage
           path: coverage.out
 
-  # Acceptance tests require API credentials and are run manually or on release
+  # Run live acceptance on main when a disposable API endpoint and key are configured.
   acceptance-tests:
     name: Acceptance Tests
     needs: build
@@ -72,12 +72,14 @@ jobs:
 
       - name: Run acceptance tests
         env:
+          TF_ACC: "1"
+          DNSCALE_API_URL: ${{ vars.DNSCALE_ACCEPTANCE_API_URL }}
           DNSCALE_API_KEY: ${{ secrets.DNSCALE_API_KEY }}
         run: |
-          if [ -n "$DNSCALE_API_KEY" ]; then
+          if [ -n "$DNSCALE_API_KEY" ] && [ -n "$DNSCALE_API_URL" ]; then
             go test -v -timeout 30m ./... -run TestAcc
           else
-            echo "DNSCALE_API_KEY not set, skipping acceptance tests"
+            echo "Set DNSCALE_ACCEPTANCE_API_URL and DNSCALE_API_KEY for disposable API acceptance tests"
           fi
 
   lint:
